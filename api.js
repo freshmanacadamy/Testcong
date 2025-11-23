@@ -648,18 +648,14 @@ const notifyAdmins = async (confessionId, text) => {
     }
   }
 };
-
 // ========== POST TO CHANNEL ========== //
 const postToChannel = async (text, number, confessionId) => {
-  const message = `#${number}\n\n${text}`;
+  const message = `#${number}\n\n${text}\n\n💬 *Comments:* 0`;
 
   try {
-    const channelMessage = await bot.sendMessage(CHANNEL_ID, message);
-    
-    // Send comment button message
-    const commentMessage = `${message}\n\n[ 👁️‍🗨️ View/Add Comments (0) ]`;
-    
-    await bot.sendMessage(CHANNEL_ID, commentMessage, {
+    // Send SINGLE message with comment button
+    await bot.sendMessage(CHANNEL_ID, message, {
+      parse_mode: 'Markdown',
       reply_markup: {
         inline_keyboard: [
           [
@@ -681,10 +677,18 @@ const postToChannel = async (text, number, confessionId) => {
       totalComments: 0
     });
     
+    console.log(`✅ Confession #${number} posted to channel successfully`);
+    
   } catch (error) {
-    console.error('Channel post error:', error);
+    console.error('❌ Channel post error:', error);
+    
+    // Log specific error details for debugging
+    if (error.response && error.response.body) {
+      console.error('Telegram API Error Details:', error.response.body);
+    }
   }
 };
+
 
 // ========== NOTIFY USER ========== //
 const notifyUser = async (userId, number, status, reason = '') => {
