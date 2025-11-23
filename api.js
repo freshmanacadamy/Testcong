@@ -37,8 +37,11 @@ const userStates = new Map();
 const userCooldowns = new Map();
 const userRateLimits = new Map();
 const comments = new Map();
+const privateChats = new Map();
+const messageHistory = new Map();
 
 let confessionNumberCounter = 1;
+let maintenanceMode = false;
 
 // ========== UTILITY FUNCTIONS ========== //
 function sanitizeInput(text) {
@@ -90,10 +93,33 @@ function recordComment(userId) {
   const now = Date.now();
   const userLimits = userRateLimits.get(userId) || [];
   userLimits.push(now);
-  // Keep only recent timestamps
   const windowStart = now - 30000; // 30 seconds
   const filtered = userLimits.filter(ts => ts > windowStart);
   userRateLimits.set(userId, filtered);
+}
+
+function getUserLevel(commentCount) {
+  if (commentCount >= 1000) return { level: 7, symbol: '👑', name: 'Level 7' };
+  if (commentCount >= 500) return { level: 6, symbol: '🏅', name: 'Level 6' };
+  if (commentCount >= 200) return { level: 5, symbol: '🥇', name: 'Level 5' };
+  if (commentCount >= 100) return { level: 4, symbol: '🥈', name: 'Level 4' };
+  if (commentCount >= 50) return { level: 3, symbol: '🥉', name: 'Level 3' };
+  if (commentCount >= 25) return { level: 2, symbol: '🥈', name: 'Level 2' };
+  return { level: 1, symbol: '🥉', name: 'Level 1' };
+}
+
+function getCommentCount(userId) {
+  let count = 0;
+  for (const commentData of comments.values()) {
+    if (commentData.comments) {
+      for (const comment of commentData.comments) {
+        if (comment.userId === userId) {
+          count++;
+        }
+      }
+    }
+  }
+  return count;
 }
 
 // ========== MAIN MENU ========== //
@@ -103,7 +129,7 @@ const showMainMenu = async (chatId) => {
       keyboard: [
         [{ text: '📝 Send Confession' }, { text: '👤 My Profile' }],
         [{ text: '🔥 Trending' }, { text: '🎯 Daily Check-in' }],
-        [{ text: '🏷️ Hashtags' }, { text: '🏆 Achievements' }],
+        [{ text: '🏷️ Hashtags' }, { text: '🏆 Best Commenters' }],
         [{ text: '⚙️ Settings' }, { text: 'ℹ️ About Us' }],
         [{ text: '🔍 Browse Users' }, { text: '📌 Rules' }]
       ],
@@ -114,12 +140,15 @@ const showMainMenu = async (chatId) => {
   const user = users.get(chatId) || {};
   const reputation = user.reputation || 0;
   const streak = user.dailyStreak || 0;
+  const commentCount = getCommentCount(chatId);
+  const levelInfo = getUserLevel(commentCount);
 
   await bot.sendMessage(chatId,
     `🤫 *JU Confession Bot*\n\n` +
     `👤 Profile: ${user.username || 'Not set'}\n` +
     `⭐ Reputation: ${reputation}\n` +
-    `🔥 Streak: ${streak} days\n\n` +
+    `🔥 Streak: ${streak} days\n` +
+    `🏆 Level: ${levelInfo.symbol} ${levelInfo.name} (${commentCount} comments)\n\n` +
     `Choose an option below:`,
     { parse_mode: 'Markdown', ...options }
   );
@@ -130,6 +159,13 @@ const handleStart = async (msg) => {
   const chatId = msg.chat.id;
   const userId = msg.from.id;
   const args = msg.text.split(' ')[1];
+
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, 
+      `⚠️ Maintenance Mode Active\n\nThe bot is currently under maintenance. Please try again later.`
+    );
+    return;
+  }
 
   // Handle comment redirection
   if (args && args.startsWith('comments_')) {
@@ -153,7 +189,18 @@ const handleStart = async (msg) => {
       following: [],
       achievements: [],
       bio: null,
-      isActive: true
+      isActive: true,
+      notifications: {
+        newFollower: true,
+        newComment: true,
+        newConfession: true,
+        directMessage: true
+      },
+      commentSettings: {
+        allowComments: 'everyone',
+        allowAnonymous: true,
+        requireApproval: false
+      }
     });
   }
 
@@ -180,6 +227,11 @@ const handleCheckin = async (msg) => {
 
   if (!user.isActive) {
     await bot.sendMessage(chatId, '❌ Your account has been blocked by admin.');
+    return;
+  }
+
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, '⚠️ Maintenance Mode Active');
     return;
   }
 
@@ -229,6 +281,11 @@ const handleSendConfession = async (msg) => {
     return;
   }
 
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, '⚠️ Maintenance Mode Active');
+    return;
+  }
+
   // Check cooldown
   if (!checkCooldown(userId, 'confession', 60000)) {
     const userCooldown = userCooldowns.get(userId) || {};
@@ -260,8 +317,17 @@ const handleMyProfile = async (msg) => {
     return;
   }
 
-  const profileText = `👤 *Your Profile*\n\n`;
-  const username = user.username ? `**Username:** @${user.username}\n` : `**Username:** Not set\n`;
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, '⚠️ Maintenance Mode Active');
+    return;
+  }
+
+  const commentCount = getCommentCount(userId);
+  const levelInfo = getUserLevel(commentCount);
+
+  const profileText = `👤 *My Profile*\n\n`;
+  const username = user.username ? `**Username:** $${user.username}\n` : `**Username:** Not set\n`;
+  const level = `**Level:** ${levelInfo.symbol} ${levelInfo.name} (${commentCount} comments)\n`;
   const bio = user.bio ? `**Bio:** ${user.bio}\n` : `**Bio:** Not set\n`;
   const followers = `**Followers:** ${user.followers?.length || 0}\n`;
   const following = `**Following:** ${user.following?.length || 0}\n`;
@@ -271,7 +337,7 @@ const handleMyProfile = async (msg) => {
   const streak = `**Daily Streak:** ${user.dailyStreak || 0} days\n`;
   const joinDate = `**Member Since:** ${new Date(user.joinedAt).toLocaleDateString()}\n`;
 
-  const fullText = profileText + username + bio + followers + following + confessions + reputation + achievements + streak + joinDate;
+  const fullText = profileText + username + level + bio + followers + following + confessions + reputation + achievements + streak + joinDate;
 
   const keyboard = {
     reply_markup: {
@@ -281,14 +347,19 @@ const handleMyProfile = async (msg) => {
           { text: '📝 Set Bio', callback_data: 'set_bio' }
         ],
         [
+          { text: '🔒 Comment Settings', callback_data: 'comment_settings' },
+          { text: '📝 My Confessions', callback_data: 'my_confessions' }
+        ],
+        [
           { text: '👥 Followers', callback_data: 'show_followers' },
           { text: '👥 Following', callback_data: 'show_following' }
         ],
         [
           { text: '🏆 View Achievements', callback_data: 'view_achievements' },
-          { text: '🔍 Browse Users', callback_data: 'browse_users' }
+          { text: '🏆 View Rankings', callback_data: 'view_rankings' }
         ],
         [
+          { text: '🔍 Browse Users', callback_data: 'browse_users' },
           { text: '🔙 Back to Menu', callback_data: 'back_to_menu' }
         ]
       ]
@@ -301,11 +372,73 @@ const handleMyProfile = async (msg) => {
   });
 };
 
+// ========== MY CONFESSIONS ========== //
+const handleMyConfessions = async (chatId, userId) => {
+  const user = users.get(userId);
+  if (!user) {
+    await bot.sendMessage(chatId, '❌ Please start the bot first with /start');
+    return;
+  }
+
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, '⚠️ Maintenance Mode Active');
+    return;
+  }
+
+  // Find user's confessions
+  const userConfessions = Array.from(confessions.values())
+    .filter(conf => conf.userId === userId)
+    .sort((a, b) => b.confessionNumber - a.confessionNumber);
+
+  if (userConfessions.length === 0) {
+    await bot.sendMessage(chatId, 
+      `📝 *My Confessions*\n\nYou haven't submitted any confessions yet.`
+    );
+    return;
+  }
+
+  let confessionsText = `📝 *My Confessions*\n\n`;
+
+  for (const conf of userConfessions.slice(0, 10)) { // Show first 10
+    const status = conf.status.charAt(0).toUpperCase() + conf.status.slice(1);
+    const comments = conf.totalComments || 0;
+    const likes = conf.likes || 0;
+    
+    confessionsText += `#${conf.confessionNumber} - ${status}\n`;
+    confessionsText += `"${conf.text.substring(0, 50)}${conf.text.length > 50 ? '...' : ''}"\n`;
+    confessionsText += `Comments: ${comments} | Likes: ${likes}\n\n`;
+  }
+
+  const keyboard = {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '📝 Send New', callback_data: 'send_confession' },
+          { text: '🔄 Refresh', callback_data: 'my_confessions' }
+        ],
+        [
+          { text: '🔙 Back to Profile', callback_data: 'my_profile' }
+        ]
+      ]
+    }
+  };
+
+  await bot.sendMessage(chatId, confessionsText, { 
+    parse_mode: 'Markdown',
+    ...keyboard
+  });
+};
+
 // ========== TRENDING CONFESSIONS ========== //
 const handleTrending = async (msg) => {
   const chatId = msg.chat.id;
-  
-  // Get approved confessions with most comments (trending)
+  const userId = msg.from.id;
+
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, '⚠️ Maintenance Mode Active');
+    return;
+  }
+
   const approvedConfessions = Array.from(confessions.values())
     .filter(conf => conf.status === 'approved')
     .sort((a, b) => (b.totalComments || 0) - (a.totalComments || 0))
@@ -349,8 +482,13 @@ const handleTrending = async (msg) => {
 // ========== HASHTAGS ========== //
 const handleHashtags = async (msg) => {
   const chatId = msg.chat.id;
-  
-  // Count hashtags from approved confessions
+  const userId = msg.from.id;
+
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, '⚠️ Maintenance Mode Active');
+    return;
+  }
+
   const hashtagCount = {};
   for (const conf of confessions.values()) {
     if (conf.status === 'approved' && conf.hashtags) {
@@ -397,54 +535,69 @@ const handleHashtags = async (msg) => {
   });
 };
 
-// ========== ACHIEVEMENTS ========== //
-const handleAchievements = async (msg) => {
+// ========== BEST COMMENTERS ========== //
+const handleBestCommenters = async (msg) => {
   const chatId = msg.chat.id;
   const userId = msg.from.id;
-  const user = users.get(userId);
 
-  if (!user) {
-    await bot.sendMessage(chatId, '❌ Please start the bot first with /start');
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, '⚠️ Maintenance Mode Active');
     return;
   }
 
-  const achievements = user.achievements || [];
+  // Count comments per user
+  const commentCounts = {};
+  for (const commentData of comments.values()) {
+    if (commentData.comments) {
+      for (const comment of commentData.comments) {
+        const userId = comment.userId;
+        commentCounts[userId] = (commentCounts[userId] || 0) + 1;
+      }
+    }
+  }
 
-  if (achievements.length === 0) {
+  // Sort users by comment count
+  const sortedUsers = Object.entries(commentCounts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 10);
+
+  if (sortedUsers.length === 0) {
     await bot.sendMessage(chatId, 
-      `🏆 *Your Achievements*\n\nNo achievements yet. Start using the bot to unlock achievements!`
+      `🏆 *Best Commenters*\n\nNo comments yet. Be the first to comment!`
     );
     return;
   }
 
-  let achievementsText = `🏆 *Your Achievements*\n\n`;
+  let commentersText = `🏆 *Best Commenters - Weekly*\n\n`;
 
-  const achievementNames = {
-    'first_confession': 'First Confession',
-    'ten_confessions': 'Confession Master',
-    'fifty_followers': 'Popular User',
-    'week_streak': 'Week Streak'
-  };
-
-  achievements.forEach(achievement => {
-    achievementsText += `• ${achievementNames[achievement] || achievement}\n`;
-  });
+  for (let i = 0; i < sortedUsers.length; i++) {
+    const [userId, count] = sortedUsers[i];
+    const user = users.get(parseInt(userId));
+    const userLevel = getUserLevel(count);
+    
+    commentersText += `${i + 1}. ${userLevel.symbol} $${user?.username || 'Anonymous'} (${count} comments)\n`;
+  }
 
   const keyboard = {
     reply_markup: {
       inline_keyboard: [
         [
-          { text: '🎯 Daily Check-in', callback_data: 'daily_checkin' },
-          { text: '📝 Send Confession', callback_data: 'send_confession' }
+          { text: '🔄 Weekly', callback_data: 'best_commenters_weekly' },
+          { text: '📅 Monthly', callback_data: 'best_commenters_monthly' }
         ],
         [
+          { text: '📈 All Time', callback_data: 'best_commenters_all' },
+          { text: '🔍 View My Rank', callback_data: 'view_my_rank' }
+        ],
+        [
+          { text: '📝 Add Comment', callback_data: 'add_comment' },
           { text: '🔙 Back to Menu', callback_data: 'back_to_menu' }
         ]
       ]
     }
   };
 
-  await bot.sendMessage(chatId, achievementsText, { 
+  await bot.sendMessage(chatId, commentersText, { 
     parse_mode: 'Markdown',
     ...keyboard
   });
@@ -453,9 +606,16 @@ const handleAchievements = async (msg) => {
 // ========== BROWSE USERS ========== //
 const handleBrowseUsers = async (msg) => {
   const chatId = msg.chat.id;
-  
+  const currentUserId = msg.from.id;
+  const userId = msg.from.id;
+
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, '⚠️ Maintenance Mode Active');
+    return;
+  }
+
   const allUsers = Array.from(users.values())
-    .filter(user => user.username && user.isActive !== false)
+    .filter(user => user.username && user.isActive !== false && user.telegramId !== currentUserId)
     .sort((a, b) => (b.reputation || 0) - (a.reputation || 0))
     .slice(0, 10);
 
@@ -474,12 +634,14 @@ const handleBrowseUsers = async (msg) => {
     const bio = user.bio || 'No bio';
     const followers = user.followers?.length || 0;
     const reputation = user.reputation || 0;
+    const commentCount = getCommentCount(user.telegramId);
+    const levelInfo = getUserLevel(commentCount);
 
-    usersText += `• @${name} (${reputation}⭐, ${followers} followers)\n`;
+    usersText += `• ${levelInfo.symbol} $${name} (${reputation}⭐, ${followers} followers)\n`;
     usersText += `  ${bio}\n\n`;
 
     keyboard.push([
-      { text: `👤 View @${name}`, callback_data: `view_profile_${user.telegramId}` }
+      { text: `👤 View $${name}`, callback_data: `view_profile_${user.telegramId}` }
     ]);
   }
 
@@ -500,7 +662,14 @@ const handleBrowseUsers = async (msg) => {
 // ========== ABOUT US ========== //
 const handleAbout = async (msg) => {
   const chatId = msg.chat.id;
-  const text = `ℹ️ *About Us*\n\nThis is an anonymous confession platform for JU students.\n\nFeatures:\n• Anonymous confessions\n• Admin approval system\n• User profiles\n• Social features\n• Comment system\n• Reputation system\n• Achievements\n• Daily check-ins\n\n100% private and secure.`;
+  const userId = msg.from.id;
+
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, '⚠️ Maintenance Mode Active');
+    return;
+  }
+
+  const text = `ℹ️ *About Us*\n\nThis is an anonymous confession platform for JU students.\n\nFeatures:\n• Anonymous confessions\n• Admin approval system\n• User profiles\n• Social features\n• Comment system\n• Reputation system\n• Achievements\n• Daily check-ins\n• Level system\n• Best commenters\n\n100% private and secure.`;
 
   const keyboard = {
     reply_markup: {
@@ -526,6 +695,13 @@ const handleAbout = async (msg) => {
 // ========== RULES ========== //
 const handleRules = async (msg) => {
   const chatId = msg.chat.id;
+  const userId = msg.from.id;
+
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, '⚠️ Maintenance Mode Active');
+    return;
+  }
+
   const text = `📌 *Confession Rules*\n\n✅ Be respectful\n✅ No personal attacks\n✅ No spam or ads\n✅ Keep it anonymous\n✅ No hate speech\n✅ No illegal content\n✅ No harassment\n✅ Use appropriate hashtags`;
 
   const keyboard = {
@@ -579,7 +755,8 @@ const handleConfessionSubmission = async (msg, text) => {
       createdAt: new Date().toISOString(),
       hashtags: hashtags,
       totalComments: 0,
-      confessionNumber: confessionNumber
+      confessionNumber: confessionNumber,
+      likes: 0
     };
 
     confessions.set(confessionId, confessionData);
@@ -648,27 +825,33 @@ const notifyAdmins = async (confessionId, text) => {
     }
   }
 };
+
 // ========== POST TO CHANNEL ========== //
 const postToChannel = async (text, number, confessionId) => {
-  const message = `#${number}\n\n${text}\n\n💬 *Comments:* 0`;
+  const message = `#${number}\n\n${text}`;
 
   try {
-    // Send SINGLE message with comment button
-    await bot.sendMessage(CHANNEL_ID, message, {
-      parse_mode: 'Markdown',
+    await bot.sendMessage(CHANNEL_ID, message);
+    
+    const commentMessage = `#${number}\n\n${text}\n\n[ 👁️‍🗨️ View/Add Comments (0) ] [ 👤 Follow Author ]`;
+    
+    await bot.sendMessage(CHANNEL_ID, commentMessage, {
       reply_markup: {
         inline_keyboard: [
           [
             { 
               text: '👁️‍🗨️ View/Add Comments', 
               url: `https://t.me/${BOT_USERNAME}?start=comments_${confessionId}`
+            },
+            { 
+              text: '👤 Follow Author', 
+              url: `https://t.me/${BOT_USERNAME}?start=profile_${confessionId}`
             }
           ]
         ]
       }
     });
 
-    // Create comment section
     comments.set(confessionId, {
       confessionId: confessionId,
       confessionNumber: number,
@@ -677,18 +860,10 @@ const postToChannel = async (text, number, confessionId) => {
       totalComments: 0
     });
     
-    console.log(`✅ Confession #${number} posted to channel successfully`);
-    
   } catch (error) {
-    console.error('❌ Channel post error:', error);
-    
-    // Log specific error details for debugging
-    if (error.response && error.response.body) {
-      console.error('Telegram API Error Details:', error.response.body);
-    }
+    console.error('Channel post error:', error);
   }
 };
-
 
 // ========== NOTIFY USER ========== //
 const notifyUser = async (userId, number, status, reason = '') => {
@@ -696,6 +871,8 @@ const notifyUser = async (userId, number, status, reason = '') => {
     let message = '';
     if (status === 'approved') {
       message = `🎉 *Your Confession #${number} was approved!*\n\nIt has been posted to the channel.\n\n⭐ +10 reputation points`;
+    } else if (status === 'rejected') {
+      message = `❌ *Confession Not Approved*\n\nReason: ${reason}\n\nYou can submit a new one.`;
     } else {
       message = `❌ *Confession Not Approved*\n\nReason: ${reason}\n\nYou can submit a new one.`;
     }
@@ -707,7 +884,7 @@ const notifyUser = async (userId, number, status, reason = '') => {
 };
 
 // ========== VIEW COMMENTS ========== //
-const handleViewComments = async (chatId, confessionId) => {
+const handleViewComments = async (chatId, confessionId, page = 1) => {
   const commentData = comments.get(confessionId);
   
   if (!commentData) {
@@ -716,33 +893,64 @@ const handleViewComments = async (chatId, confessionId) => {
   }
 
   const commentList = commentData.comments || [];
-  
-  let commentText = `💬 Comments for Confession #${commentData.confessionNumber}\n\n`;
-  
-  if (commentList.length === 0) {
+  const commentsPerPage = 3;
+  const totalPages = Math.ceil(commentList.length / commentsPerPage);
+  const startIndex = (page - 1) * commentsPerPage;
+  const endIndex = startIndex + commentsPerPage;
+  const pageComments = commentList.slice(startIndex, endIndex);
+
+  let commentText = `💬 Comments for Confession #${commentData.confessionNumber}\n`;
+  commentText += `This is the confession text...\n\n`;
+
+  if (pageComments.length === 0) {
     commentText += 'No comments yet. Be the first to comment!\n\n';
   } else {
-    commentText += `Total Comments: ${commentList.length}\n\n`;
-    commentList.forEach((comment, index) => {
-      commentText += `${index + 1}. ${comment.text}\n`;
-      commentText += `   - ${comment.timestamp}\n\n`;
-    });
+    commentText += `Comments (${startIndex + 1}-${Math.min(endIndex, commentList.length)} of ${commentList.length}):\n\n`;
+    for (let i = 0; i < pageComments.length; i++) {
+      const comment = pageComments[i];
+      const user = users.get(comment.userId);
+      const userLevel = getUserLevel(getCommentCount(comment.userId));
+      
+      commentText += `${startIndex + i + 1}. ${comment.text}\n`;
+      commentText += `   - ${userLevel.symbol} $${user?.username || 'Anonymous'}\n\n`;
+    }
   }
+
+  const confession = confessions.get(confessionId);
+  const author = users.get(confession?.userId);
 
   const keyboard = {
     reply_markup: {
       inline_keyboard: [
         [
           { text: '📝 Add Comment', callback_data: `add_comment_${confessionId}` },
-          { text: '🔄 Refresh', callback_data: `refresh_comments_${confessionId}` }
-        ],
-        [
-          { text: '🎯 Daily Check-in', callback_data: 'daily_checkin' },
-          { text: '🔙 Back to Menu', callback_data: 'back_to_menu' }
+          { text: author ? `👤 Follow $${author.username}` : '👤 Follow Author', callback_data: `follow_author_${confessionId}` }
         ]
       ]
     }
   };
+
+  // Add pagination buttons if needed
+  if (totalPages > 1) {
+    const paginationRow = [];
+    
+    if (page > 1) {
+      paginationRow.push({ text: '⬅️ Previous', callback_data: `comments_page_${confessionId}_${page - 1}` });
+    }
+    
+    paginationRow.push({ text: `${page}/${totalPages}`, callback_data: `comments_page_${confessionId}_${page}` });
+    
+    if (page < totalPages) {
+      paginationRow.push({ text: 'Next ➡️', callback_data: `comments_page_${confessionId}_${page + 1}` });
+    }
+    
+    keyboard.reply_markup.inline_keyboard.push(paginationRow);
+  }
+
+  keyboard.reply_markup.inline_keyboard.push([
+    { text: '👤 View Profile', callback_data: 'view_profile' },
+    { text: '🔙 Back to Menu', callback_data: 'back_to_menu' }
+  ]);
 
   await bot.sendMessage(chatId, commentText, { 
     parse_mode: 'Markdown',
@@ -752,14 +960,13 @@ const handleViewComments = async (chatId, confessionId) => {
 
 // ========== ADD COMMENT ========== //
 const handleAddComment = async (chatId, confessionId, commentText) => {
-  const userId = chatId; // In this context, chatId is the user's ID
+  const userId = chatId;
   
   if (!commentText || commentText.trim().length < 3) {
     await bot.sendMessage(chatId, '❌ Comment too short. Minimum 3 characters.');
     return;
   }
 
-  // Check rate limit
   if (!checkCommentRateLimit(userId)) {
     await bot.sendMessage(chatId, '❌ Too many comments. Please wait before adding another comment.');
     return;
@@ -789,17 +996,14 @@ const handleAddComment = async (chatId, confessionId, commentText) => {
   commentData.totalComments = (commentData.totalComments || 0) + 1;
   comments.set(confessionId, commentData);
 
-  // Update confession total comments
   const confession = confessions.get(confessionId);
   if (confession) {
     confession.totalComments = commentData.totalComments;
     confessions.set(confessionId, confession);
   }
 
-  // Record comment for rate limiting
   recordComment(userId);
 
-  // Update user reputation
   const user = users.get(userId);
   if (user) {
     user.reputation = (user.reputation || 0) + 5;
@@ -808,7 +1012,6 @@ const handleAddComment = async (chatId, confessionId, commentText) => {
 
   await bot.sendMessage(chatId, '✅ Comment added successfully!');
   
-  // Show updated comments
   await handleViewComments(chatId, confessionId);
 };
 
@@ -846,6 +1049,18 @@ const handleAdmin = async (msg) => {
         [
           { text: '📊 Bot Statistics', callback_data: 'bot_stats' },
           { text: '❌ Block User', callback_data: 'block_user' }
+        ],
+        [
+          { text: '💬 Monitor Chats', callback_data: 'monitor_chats' },
+          { text: '👤 Add Admin', callback_data: 'add_admin' }
+        ],
+        [
+          { text: '🔧 Maintenance Mode', callback_data: maintenanceMode ? 'disable_maintenance' : 'enable_maintenance' },
+          { text: '✉️ Message User', callback_data: 'message_user' }
+        ],
+        [
+          { text: '📢 Broadcast Message', callback_data: 'broadcast_message' },
+          { text: '⚙️ Bot Settings', callback_data: 'bot_settings' }
         ]
       ]
     }
@@ -864,8 +1079,12 @@ const handleCallbackQuery = async (callbackQuery) => {
   const data = callbackQuery.data;
   const chatId = message.chat.id;
 
+  if (maintenanceMode && !isAdmin(userId) && !data.startsWith('admin_')) {
+    await bot.answerCallbackQuery(callbackQuery.id, { text: '⚠️ Maintenance Mode Active' });
+    return;
+  }
+
   try {
-    // Handle different callback types
     if (data.startsWith('approve_')) {
       const confessionId = data.replace('approve_', '');
       await handleApproveConfession(chatId, userId, confessionId, callbackQuery.id);
@@ -875,12 +1094,20 @@ const handleCallbackQuery = async (callbackQuery) => {
     } else if (data.startsWith('add_comment_')) {
       const confessionId = data.replace('add_comment_', '');
       await handleStartComment(chatId, confessionId, callbackQuery.id);
-    } else if (data.startsWith('refresh_comments_')) {
-      const confessionId = data.replace('refresh_comments_', '');
-      await handleViewComments(chatId, confessionId);
+    } else if (data.startsWith('comments_page_')) {
+      const parts = data.split('_');
+      const confessionId = parts[2];
+      const page = parseInt(parts[3]);
+      await handleViewComments(chatId, confessionId, page);
     } else if (data.startsWith('view_profile_')) {
       const targetUserId = parseInt(data.replace('view_profile_', ''));
       await handleViewProfile(chatId, targetUserId, callbackQuery.id);
+    } else if (data.startsWith('follow_')) {
+      const targetUserId = parseInt(data.replace('follow_', ''));
+      await handleFollowUser(chatId, userId, targetUserId);
+    } else if (data.startsWith('unfollow_')) {
+      const targetUserId = parseInt(data.replace('unfollow_', ''));
+      await handleUnfollowUser(chatId, userId, targetUserId);
     } else if (data === 'send_confession') {
       await handleSendConfession({ chat: { id: chatId }, from: { id: userId } });
     } else if (data === 'my_profile') {
@@ -904,22 +1131,35 @@ const handleCallbackQuery = async (callbackQuery) => {
     } else if (data === 'set_bio') {
       await handleStartSetBio(chatId, userId);
     } else if (data === 'show_followers') {
-      await handleShowFollowers(chatId, userId);
+      await handleShowFollowers({ chat: { id: chatId }, from: { id: userId } });
     } else if (data === 'show_following') {
-      await handleShowFollowing(chatId, userId);
+      await handleShowFollowing({ chat: { id: chatId }, from: { id: userId } });
     } else if (data === 'view_achievements') {
       await handleAchievements({ chat: { id: chatId }, from: { id: userId } });
     } else if (data === 'browse_users') {
       await handleBrowseUsers({ chat: { id: chatId }, from: { id: userId } });
-    } else if (data.startsWith('view_user_')) {
-      const targetUserId = parseInt(data.replace('view_user_', ''));
-      await handleViewUser(chatId, userId, targetUserId);
-    } else if (data.startsWith('follow_')) {
-      const targetUserId = parseInt(data.replace('follow_', ''));
-      await handleFollowUser(chatId, userId, targetUserId);
-    } else if (data.startsWith('unfollow_')) {
-      const targetUserId = parseInt(data.replace('unfollow_', ''));
-      await handleUnfollowUser(chatId, userId, targetUserId);
+    } else if (data === 'my_confessions') {
+      await handleMyConfessions(chatId, userId);
+    } else if (data === 'comment_settings') {
+      await handleCommentSettings(chatId, userId);
+    } else if (data === 'view_rankings') {
+      await handleBestCommenters({ chat: { id: chatId }, from: { id: userId } });
+    } else if (data === 'view_my_rank') {
+      await handleViewMyRank(chatId, userId);
+    } else if (data === 'monitor_chats') {
+      await handleMonitorChats(chatId, userId);
+    } else if (data === 'add_admin') {
+      await handleAddAdmin(chatId, userId);
+    } else if (data === 'enable_maintenance') {
+      await handleEnableMaintenance(chatId, userId);
+    } else if (data === 'disable_maintenance') {
+      await handleDisableMaintenance(chatId, userId);
+    } else if (data === 'message_user') {
+      await handleMessageUser(chatId, userId);
+    } else if (data === 'broadcast_message') {
+      await handleBroadcastMessage(chatId, userId);
+    } else if (data === 'bot_settings') {
+      await handleBotSettings(chatId, userId);
     }
 
     await bot.answerCallbackQuery(callbackQuery.id);
@@ -945,27 +1185,29 @@ const handleApproveConfession = async (chatId, userId, confessionId, callbackQue
   confession.status = 'approved';
   confessions.set(confessionId, confession);
 
-  // Update user reputation
   const user = users.get(confession.userId);
   if (user) {
     user.reputation = (user.reputation || 0) + 10;
     users.set(confession.userId, user);
   }
 
-  // Post to channel
   await postToChannel(confession.text, confession.confessionNumber, confessionId);
-
-  // Notify user
   await notifyUser(confession.userId, confession.confessionNumber, 'approved');
 
-  await bot.editMessageText(
-    `✅ *Confession #${confession.confessionNumber} Approved!*\n\nPosted to channel successfully.`,
-    { 
-      chat_id: chatId,
-      message_id: message.message_id,
-      parse_mode: 'Markdown'
-    }
-  );
+  try {
+    await bot.editMessageText(
+      `✅ *Confession #${confession.confessionNumber} Approved!*\n\nPosted to channel successfully.`,
+      { 
+        chat_id: chatId,
+        message_id: message.message_id,
+        parse_mode: 'Markdown'
+      }
+    );
+  } catch (editError) {
+    await bot.sendMessage(chatId, 
+      `✅ *Confession #${confession.confessionNumber} Approved!*\n\nPosted to channel successfully.`
+    );
+  }
   
   await bot.answerCallbackQuery(callbackQueryId, { text: 'Approved!' });
 };
@@ -976,10 +1218,10 @@ const handleRejectConfession = async (chatId, userId, confessionId, callbackQuer
     return;
   }
 
-  // Store rejection state
   userStates.set(userId, {
     state: 'awaiting_rejection_reason',
-    confessionId: confessionId
+    confessionId: confessionId,
+    originalCallbackQueryId: callbackQueryId
   });
 
   await bot.editMessageText(
@@ -1017,8 +1259,12 @@ const handleViewProfile = async (chatId, targetUserId, callbackQueryId) => {
     return;
   }
 
+  const commentCount = getCommentCount(targetUserId);
+  const levelInfo = getUserLevel(commentCount);
+
   const profileText = `👤 *Profile*\n\n`;
-  const username = targetUser.username ? `**Username:** @${targetUser.username}\n` : '';
+  const username = targetUser.username ? `**Username:** $${targetUser.username}\n` : '';
+  const level = `**Level:** ${levelInfo.symbol} ${levelInfo.name} (${commentCount} comments)\n`;
   const bio = targetUser.bio ? `**Bio:** ${targetUser.bio}\n` : `**Bio:** No bio\n`;
   const followers = `**Followers:** ${targetUser.followers?.length || 0}\n`;
   const following = `**Following:** ${targetUser.following?.length || 0}\n`;
@@ -1027,7 +1273,7 @@ const handleViewProfile = async (chatId, targetUserId, callbackQueryId) => {
   const achievements = `**Achievements:** ${targetUser.achievements?.length || 0}\n`;
   const joinDate = `**Member Since:** ${new Date(targetUser.joinedAt).toLocaleDateString()}\n`;
 
-  const fullText = profileText + username + bio + followers + following + confessions + reputation + achievements + joinDate;
+  const fullText = profileText + username + level + bio + followers + following + confessions + reputation + achievements + joinDate;
 
   const isFollowing = currentUser?.following?.includes(targetUserId);
   
@@ -1038,14 +1284,22 @@ const handleViewProfile = async (chatId, targetUserId, callbackQueryId) => {
     ]
   ];
   
+  keyboard.push([{ text: '💬 Message', callback_data: `message_user_${targetUserId}` }]);
   keyboard.push([{ text: '🔙 Back to Menu', callback_data: 'back_to_menu' }]);
 
-  await bot.editMessageText(fullText, { 
-    chat_id: chatId,
-    message_id: message.message_id,
-    parse_mode: 'Markdown',
-    reply_markup: { inline_keyboard: keyboard }
-  });
+  try {
+    await bot.editMessageText(fullText, { 
+      chat_id: chatId,
+      message_id: message.message_id,
+      parse_mode: 'Markdown',
+      reply_markup: { inline_keyboard: keyboard }
+    });
+  } catch (error) {
+    await bot.sendMessage(chatId, fullText, {
+      parse_mode: 'Markdown',
+      reply_markup: { inline_keyboard: keyboard }
+    });
+  }
 };
 
 // ========== MANAGE USERS (ADMIN) ========== //
@@ -1063,7 +1317,7 @@ const handleManageUsers = async (chatId, userId) => {
   for (const [id, userData] of allUsersArray.slice(0, 10)) {
     const username = userData.username || 'No username';
     keyboard.push([
-      { text: `🔍 View @${username}`, callback_data: `view_user_${id}` }
+      { text: `🔍 View $${username}`, callback_data: `view_user_${id}` }
     ]);
   }
   
@@ -1094,15 +1348,18 @@ const handleReviewConfessions = async (chatId, userId) => {
   }
 
   let confessionsText = `📝 *Pending Confessions*\n\n`;
-  const keyboard = [];
 
   for (const conf of pendingConfessions) {
     const user = users.get(conf.userId);
-    const username = user?.username ? `@${user.username}` : `ID: ${conf.userId}`;
+    const username = user?.username ? `$${user.username}` : `ID: ${conf.userId}`;
     
     confessionsText += `• From: ${username}\n`;
     confessionsText += `  Confession: "${conf.text.substring(0, 50)}${conf.text.length > 50 ? '...' : ''}"\n\n`;
-    
+  }
+
+  const keyboard = [];
+
+  for (const conf of pendingConfessions) {
     keyboard.push([
       { text: `✅ Approve #${conf.confessionNumber}`, callback_data: `approve_${conf.confessionId}` },
       { text: `❌ Reject #${conf.confessionNumber}`, callback_data: `reject_${conf.confessionId}` }
@@ -1129,6 +1386,7 @@ const handleBotStats = async (chatId, userId) => {
   const pendingConfessions = Array.from(confessions.values()).filter(c => c.status === 'pending').length;
   const approvedConfessions = Array.from(confessions.values()).filter(c => c.status === 'approved').length;
   const rejectedConfessions = Array.from(confessions.values()).filter(c => c.status === 'rejected').length;
+  const totalComments = Array.from(comments.values()).reduce((sum, commentData) => sum + (commentData.comments?.length || 0), 0);
 
   const statsText = `📊 *Bot Statistics*\n\n`;
   const usersStat = `**Total Users:** ${totalUsers}\n`;
@@ -1136,8 +1394,10 @@ const handleBotStats = async (chatId, userId) => {
   const pendingStat = `**Pending Confessions:** ${pendingConfessions}\n`;
   const approvedStat = `**Approved Confessions:** ${approvedConfessions}\n`;
   const rejectedStat = `**Rejected Confessions:** ${rejectedConfessions}\n`;
+  const commentsStat = `**Total Comments:** ${totalComments}\n`;
+  const maintenanceStat = `**Maintenance Mode:** ${maintenanceMode ? '✅ Enabled' : '❌ Disabled'}\n`;
 
-  const fullText = statsText + usersStat + confessionsStat + pendingStat + approvedStat + rejectedStat;
+  const fullText = statsText + usersStat + confessionsStat + pendingStat + approvedStat + rejectedStat + commentsStat + maintenanceStat;
 
   const keyboard = {
     reply_markup: {
@@ -1178,7 +1438,7 @@ const handleStartSetUsername = async (chatId, userId) => {
   });
 
   await bot.sendMessage(chatId, 
-    `📝 *Set Username*\n\nEnter your desired username (without @):\n\nMust be 3-20 characters, letters/numbers/underscores only.`
+    `📝 *Set Username*\n\nEnter your desired username (without $ symbol):\n\nMust be 3-20 characters, letters/numbers/underscores only.`
   );
 };
 
@@ -1193,8 +1453,11 @@ const handleStartSetBio = async (chatId, userId) => {
   );
 };
 
-const handleShowFollowers = async (chatId, userId) => {
+const handleShowFollowers = async (msg) => {
+  const chatId = msg.chat.id;
+  const userId = msg.from.id;
   const user = users.get(userId);
+
   if (!user) {
     await bot.sendMessage(chatId, '❌ Please start the bot first with /start');
     return;
@@ -1213,8 +1476,10 @@ const handleShowFollowers = async (chatId, userId) => {
   
   for (const followerId of followers) {
     const follower = users.get(followerId);
-    const name = follower?.username || 'Anonymous';
-    followersText += `• @${name}\n`;
+    const name = follower?.username ? `$${follower.username}` : 'Anonymous';
+    const commentCount = getCommentCount(followerId);
+    const levelInfo = getUserLevel(commentCount);
+    followersText += `• ${levelInfo.symbol} ${name}\n`;
   }
 
   const keyboard = {
@@ -1234,8 +1499,11 @@ const handleShowFollowers = async (chatId, userId) => {
   });
 };
 
-const handleShowFollowing = async (chatId, userId) => {
+const handleShowFollowing = async (msg) => {
+  const chatId = msg.chat.id;
+  const userId = msg.from.id;
   const user = users.get(userId);
+
   if (!user) {
     await bot.sendMessage(chatId, '❌ Please start the bot first with /start');
     return;
@@ -1254,8 +1522,10 @@ const handleShowFollowing = async (chatId, userId) => {
   
   for (const followingId of following) {
     const followee = users.get(followingId);
-    const name = followee?.username || 'Anonymous';
-    followingText += `• @${name}\n`;
+    const name = followee?.username ? `$${followee.username}` : 'Anonymous';
+    const commentCount = getCommentCount(followingId);
+    const levelInfo = getUserLevel(commentCount);
+    followingText += `• ${levelInfo.symbol} ${name}\n`;
   }
 
   const keyboard = {
@@ -1288,9 +1558,13 @@ const handleViewUser = async (chatId, adminId, targetUserId) => {
     return;
   }
 
+  const commentCount = getCommentCount(targetUserId);
+  const levelInfo = getUserLevel(commentCount);
+
   const text = `👤 *User Details*\n\n`;
   const id = `**User ID:** ${user.telegramId}\n`;
-  const username = user.username ? `**Username:** @${user.username}\n` : '';
+  const username = user.username ? `**Username:** $${user.username}\n` : '';
+  const level = `**Level:** ${levelInfo.symbol} ${levelInfo.name} (${commentCount} comments)\n`;
   const bio = user.bio ? `**Bio:** ${user.bio}\n` : '';
   const followers = `**Followers:** ${user.followers?.length || 0}\n`;
   const following = `**Following:** ${user.following?.length || 0}\n`;
@@ -1300,12 +1574,12 @@ const handleViewUser = async (chatId, adminId, targetUserId) => {
   const status = `**Status:** ${user.isActive ? '✅ Active' : '❌ Blocked'}\n`;
   const joinDate = `**Join Date:** ${new Date(user.joinedAt).toLocaleDateString()}\n`;
 
-  const fullText = text + id + username + bio + followers + following + confessions + reputation + achievements + status + joinDate;
+  const fullText = text + id + username + level + bio + followers + following + confessions + reputation + achievements + status + joinDate;
 
   const keyboard = {
     inline_keyboard: [
       [
-        { text: '✉️ Message User', callback_data: `message_${targetUserId}` },
+        { text: '✉️ Message User', callback_data: `message_user_${targetUserId}` },
         { text: user.isActive ? '❌ Block User' : '✅ Unblock User', callback_data: `toggle_block_${targetUserId}` }
       ],
       [
@@ -1330,21 +1604,24 @@ const handleFollowUser = async (chatId, userId, targetUserId) => {
     return;
   }
 
-  // Add to current user's following
+  if (userId === targetUserId) {
+    await bot.sendMessage(chatId, '❌ You cannot follow yourself');
+    return;
+  }
+
   if (!currentUser.following) currentUser.following = [];
   if (!currentUser.following.includes(targetUserId)) {
     currentUser.following.push(targetUserId);
     users.set(userId, currentUser);
   }
 
-  // Add to target user's followers
   if (!targetUser.followers) targetUser.followers = [];
   if (!targetUser.followers.includes(userId)) {
     targetUser.followers.push(userId);
     users.set(targetUserId, targetUser);
   }
 
-  await bot.sendMessage(chatId, '✅ Following!');
+  await bot.sendMessage(chatId, `✅ Following $${targetUser.username || 'User'}!`);
 };
 
 const handleUnfollowUser = async (chatId, userId, targetUserId) => {
@@ -1356,19 +1633,17 @@ const handleUnfollowUser = async (chatId, userId, targetUserId) => {
     return;
   }
 
-  // Remove from current user's following
   if (currentUser.following) {
     currentUser.following = currentUser.following.filter(id => id !== targetUserId);
     users.set(userId, currentUser);
   }
 
-  // Remove from target user's followers
   if (targetUser.followers) {
     targetUser.followers = targetUser.followers.filter(id => id !== userId);
     users.set(targetUserId, targetUser);
   }
 
-  await bot.sendMessage(chatId, '❌ Unfollowed');
+  await bot.sendMessage(chatId, `❌ Unfollowed $${targetUser.username || 'User'}`);
 };
 
 // ========== HELP COMMAND ========== //
@@ -1385,11 +1660,14 @@ const handleHelp = async (msg) => {
     `4. See it posted in the channel\n\n` +
     `*Features:*\n` +
     `• Anonymous confessions\n` +
-    `• User profiles\n` +
+    `• User profiles with $username\n` +
+    `• Social features (follow/unfollow)\n` +
     `• Reputation system\n` +
     `• Achievements\n` +
     `• Daily check-ins\n` +
-    `• Comment system\n\n` +
+    `• Comment system\n` +
+    `• User levels with symbols\n` +
+    `• Best commenters leaderboard\n\n` +
     `*Commands:*\n` +
     `/start - Start the bot\n` +
     `/checkin - Daily check-in\n` +
@@ -1418,6 +1696,206 @@ const handleSettings = async (msg) => {
   );
 };
 
+// ========== COMMENT SETTINGS ========== //
+const handleCommentSettings = async (chatId, userId) => {
+  const user = users.get(userId);
+  if (!user) {
+    await bot.sendMessage(chatId, '❌ Please start the bot first with /start');
+    return;
+  }
+
+  const settings = user.commentSettings || {};
+  
+  let settingsText = `🔒 *Comment Settings*\n\n`;
+  settingsText += `Your confessions can receive comments:\n`;
+  settingsText += `• From Everyone: ${settings.allowComments === 'everyone' ? '✅' : '❌'}\n`;
+  settingsText += `• Only Followers: ${settings.allowComments === 'followers' ? '✅' : '❌'}\n`;
+  settingsText += `• Admin Only: ${settings.allowComments === 'admin' ? '✅' : '❌'}\n\n`;
+  settingsText += `Anonymous comments: ${settings.allowAnonymous ? '✅' : '❌'}\n`;
+  settingsText += `Comment approval: ${settings.requireApproval ? '✅ Manual Approval' : '❌ Disabled'}\n`;
+
+  const keyboard = {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: settings.allowComments === 'everyone' ? '✅ From Everyone' : '❌ From Everyone', callback_data: 'comment_everyone' },
+          { text: settings.allowComments === 'followers' ? '✅ Only Followers' : '❌ Only Followers', callback_data: 'comment_followers' }
+        ],
+        [
+          { text: settings.allowAnonymous ? '✅ Anonymous' : '❌ Anonymous', callback_data: 'comment_anon' },
+          { text: settings.requireApproval ? '✅ Manual Approval' : '❌ Manual Approval', callback_data: 'comment_approve' }
+        ],
+        [
+          { text: '💾 Save Settings', callback_data: 'save_comment_settings' },
+          { text: '🔙 Back to Profile', callback_data: 'my_profile' }
+        ]
+      ]
+    }
+  };
+
+  await bot.sendMessage(chatId, settingsText, { 
+    parse_mode: 'Markdown',
+    ...keyboard
+  });
+};
+
+// ========== VIEW MY RANK ========== //
+const handleViewMyRank = async (chatId, userId) => {
+  const commentCount = getCommentCount(userId);
+  const levelInfo = getUserLevel(commentCount);
+
+  // Count all users' comments
+  const commentCounts = {};
+  for (const commentData of comments.values()) {
+    if (commentData.comments) {
+      for (const comment of commentData.comments) {
+        const userId = comment.userId;
+        commentCounts[userId] = (commentCounts[userId] || 0) + 1;
+      }
+    }
+  }
+
+  const sortedUsers = Object.entries(commentCounts)
+    .sort((a, b) => b[1] - a[1])
+    .map(([id, count]) => ({ id: parseInt(id), count }));
+
+  const userRank = sortedUsers.findIndex(user => user.id === userId) + 1;
+
+  let rankText = `🏆 *Your Comment Rank*\n\n`;
+  rankText += `Level: ${levelInfo.symbol} ${levelInfo.name}\n`;
+  rankText += `Comments: ${commentCount}\n`;
+  rankText += `Rank: #${userRank} of ${sortedUsers.length} users\n\n`;
+  rankText += `Keep commenting to climb the leaderboard!`;
+
+  const keyboard = {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '📝 Add Comment', callback_data: 'add_comment' },
+          { text: '🏆 View Rankings', callback_data: 'best_commenters' }
+        ],
+        [
+          { text: '🔙 Back to Menu', callback_data: 'back_to_menu' }
+        ]
+      ]
+    }
+  };
+
+  await bot.sendMessage(chatId, rankText, { 
+    parse_mode: 'Markdown',
+    ...keyboard
+  });
+};
+
+// ========== ADMIN MONITOR CHATS ========== //
+const handleMonitorChats = async (chatId, userId) => {
+  if (!isAdmin(userId)) {
+    await bot.sendMessage(chatId, '❌ Access denied');
+    return;
+  }
+
+  let chatsText = `💬 *Monitor Private Chats*\n\n`;
+  chatsText += `Recent private messages:\n\n`;
+
+  // Show recent chat history
+  const recentChats = Array.from(messageHistory.entries())
+    .slice(0, 5)
+    .map(([id, data]) => {
+      return `• ${data.from} → ${data.to}: "${data.message.substring(0, 20)}..."\n`;
+    })
+    .join('');
+
+  chatsText += recentChats || 'No recent chats to monitor.\n';
+
+  const keyboard = {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '🔄 Refresh', callback_data: 'monitor_chats' },
+          { text: '🔍 Search User', callback_data: 'search_user' }
+        ],
+        [
+          { text: '🔙 Admin Menu', callback_data: 'admin_menu' }
+        ]
+      ]
+    }
+  };
+
+  await bot.sendMessage(chatId, chatsText, { 
+    parse_mode: 'Markdown',
+    ...keyboard
+  });
+};
+
+// ========== ADMIN ADD ADMIN ========== //
+const handleAddAdmin = async (chatId, userId) => {
+  if (!isAdmin(userId)) {
+    await bot.sendMessage(chatId, '❌ Access denied');
+    return;
+  }
+
+  await bot.sendMessage(chatId, 
+    `👤 *Add New Admin*\n\nEnter user ID to make admin:\n(Use @userinfobot to get user ID)\n\nUser ID: ___________\n\nPermissions:\n✅ View Chats\n✅ Manage Users\n✅ Approve Confessions\n✅ Block Users\n✅ Add Admins\n✅ Maintenance Mode`
+  );
+};
+
+// ========== ADMIN MAINTENANCE MODE ========== //
+const handleEnableMaintenance = async (chatId, userId) => {
+  if (!isAdmin(userId)) {
+    await bot.sendMessage(chatId, '❌ Access denied');
+    return;
+  }
+
+  maintenanceMode = true;
+  await bot.sendMessage(chatId, '🔧 Maintenance Mode: ✅ Enabled\n\nThe bot is now under maintenance.');
+};
+
+const handleDisableMaintenance = async (chatId, userId) => {
+  if (!isAdmin(userId)) {
+    await bot.sendMessage(chatId, '❌ Access denied');
+    return;
+  }
+
+  maintenanceMode = false;
+  await bot.sendMessage(chatId, '🔧 Maintenance Mode: ❌ Disabled\n\nThe bot is now operational.');
+};
+
+// ========== ADMIN MESSAGE USER ========== //
+const handleMessageUser = async (chatId, userId) => {
+  if (!isAdmin(userId)) {
+    await bot.sendMessage(chatId, '❌ Access denied');
+    return;
+  }
+
+  await bot.sendMessage(chatId, 
+    `✉️ *Message User*\n\nEnter user ID or username:\n\nUser ID: ___________\n\nMessage Type:\n• Private Message\n• Broadcast\n\nMessage Content:\nType your message here...`
+  );
+};
+
+// ========== ADMIN BROADCAST MESSAGE ========== //
+const handleBroadcastMessage = async (chatId, userId) => {
+  if (!isAdmin(userId)) {
+    await bot.sendMessage(chatId, '❌ Access denied');
+    return;
+  }
+
+  await bot.sendMessage(chatId, 
+    `📢 *Broadcast Message*\n\nMessage Type:\n• To All Users\n• To Active Users\n• To Verified Users\n\nMessage Content:\nType your broadcast message...`
+  );
+};
+
+// ========== ADMIN BOT SETTINGS ========== //
+const handleBotSettings = async (chatId, userId) => {
+  if (!isAdmin(userId)) {
+    await bot.sendMessage(chatId, '❌ Access denied');
+    return;
+  }
+
+  await bot.sendMessage(chatId, 
+    `⚙️ *Bot Settings*\n\n• Maintenance Mode\n• User Limits\n• Rate Limits\n• Channel Settings\n• Admin Permissions\n• Message Templates\n\nUse admin panel for configuration.`
+  );
+};
+
 // ========== MESSAGE HANDLER ========== //
 const handleMessage = async (msg) => {
   const chatId = msg.chat.id;
@@ -1426,7 +1904,11 @@ const handleMessage = async (msg) => {
 
   if (!text) return;
 
-  // Check if user is waiting for confession input
+  if (maintenanceMode && !isAdmin(userId)) {
+    await bot.sendMessage(chatId, '⚠️ Maintenance Mode Active\n\nThe bot is currently under maintenance. Please try again later.');
+    return;
+  }
+
   const userState = userStates.get(userId);
   if (userState && userState.state === 'awaiting_confession') {
     await handleConfessionSubmission(msg, text);
@@ -1434,21 +1916,18 @@ const handleMessage = async (msg) => {
     return;
   }
 
-  // Check if user is waiting for comment input
   if (userState && userState.state === 'awaiting_comment') {
     await handleAddComment(chatId, userState.confessionId, text);
     userStates.delete(userId);
     return;
   }
 
-  // Check if user is setting username
   if (userState && userState.state === 'awaiting_username') {
     if (text.length < 3 || text.length > 20 || !/^[a-zA-Z0-9_]+$/.test(text)) {
       await bot.sendMessage(chatId, '❌ Invalid username. Use 3-20 characters (letters, numbers, underscores only).');
       return;
     }
 
-    // Check if username already exists
     const existingUser = Array.from(users.values()).find(u => u.username === text && u.telegramId !== userId);
     if (existingUser) {
       await bot.sendMessage(chatId, '❌ Username already taken. Choose another one.');
@@ -1459,13 +1938,12 @@ const handleMessage = async (msg) => {
     if (user) {
       user.username = text;
       users.set(userId, user);
-      await bot.sendMessage(chatId, `✅ Username updated to @${text}`);
+      await bot.sendMessage(chatId, `✅ Username updated to $${text}`);
     }
     userStates.delete(userId);
     return;
   }
 
-  // Check if user is setting bio
   if (userState && userState.state === 'awaiting_bio') {
     if (text.length > 100) {
       await bot.sendMessage(chatId, '❌ Bio too long. Maximum 100 characters.');
@@ -1482,8 +1960,7 @@ const handleMessage = async (msg) => {
     return;
   }
 
-  // Check if admin is providing rejection reason
-  if (userState && userState.state === 'awaiting_rejection_reason') {
+  if (userState && userState.state === 'awaiting_rejection_reason' && isAdmin(userId)) {
     const confessionId = userState.confessionId;
     const confession = confessions.get(confessionId);
     
@@ -1492,7 +1969,6 @@ const handleMessage = async (msg) => {
       confession.rejectionReason = text;
       confessions.set(confessionId, confession);
 
-      // Notify user
       await notifyUser(confession.userId, 0, 'rejected', text);
       
       await bot.sendMessage(chatId, `✅ Confession rejected.`);
@@ -1501,7 +1977,6 @@ const handleMessage = async (msg) => {
     return;
   }
 
-  // Handle commands
   if (text.startsWith('/')) {
     switch (text) {
       case '/start':
@@ -1520,7 +1995,6 @@ const handleMessage = async (msg) => {
         await showMainMenu(chatId);
     }
   } else {
-    // Handle keyboard commands
     switch (text) {
       case '📝 Send Confession':
         await handleSendConfession(msg);
@@ -1537,8 +2011,8 @@ const handleMessage = async (msg) => {
       case '🏷️ Hashtags':
         await handleHashtags(msg);
         break;
-      case '🏆 Achievements':
-        await handleAchievements(msg);
+      case '🏆 Best Commenters':
+        await handleBestCommenters(msg);
         break;
       case '🔍 Browse Users':
         await handleBrowseUsers(msg);
@@ -1552,10 +2026,6 @@ const handleMessage = async (msg) => {
       case '⚙️ Settings':
         await handleSettings(msg);
         break;
-      case '📋 My Products': // For compatibility with main menu
-      case '📞 Contact Admin':
-        await showMainMenu(chatId);
-        break;
       default:
         await showMainMenu(chatId);
     }
@@ -1564,18 +2034,15 @@ const handleMessage = async (msg) => {
 
 // ========== VERCEL HANDLER ========== //
 module.exports = async (req, res) => {
-  // Set CORS headers
   res.setHeader('Access-Control-Allow-Credentials', true);
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET,OPTIONS,PATCH,DELETE,POST,PUT');
   res.setHeader('Access-Control-Allow-Headers', 'X-CSRF-Token, X-Requested-With, Accept, Accept-Version, Content-Length, Content-MD5, Content-Type, Date, X-Api-Version');
 
-  // Handle preflight requests
   if (req.method === 'OPTIONS') {
     return res.status(200).end();
   }
 
-  // Handle GET requests (for webhook setup and health checks)
   if (req.method === 'GET') {
     return res.status(200).json({
       status: 'online',
@@ -1584,17 +2051,16 @@ module.exports = async (req, res) => {
       stats: {
         users: users.size,
         confessions: confessions.size,
-        comments: comments.size
+        comments: comments.size,
+        maintenanceMode: maintenanceMode
       }
     });
   }
 
-  // Handle POST requests (Telegram webhook updates)
   if (req.method === 'POST') {
     try {
       const update = req.body;
 
-      // Handle different update types
       if (update.message) {
         await handleMessage(update.message);
       } else if (update.callback_query) {
@@ -1608,7 +2074,6 @@ module.exports = async (req, res) => {
     }
   }
 
-  // Method not allowed
   return res.status(405).json({ error: 'Method not allowed' });
 };
 
